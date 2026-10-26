@@ -1,0 +1,115 @@
+diff --git a/backend/server.js b/backend/server.js
+index 679c17f..80f074c 100644
+--- a/backend/server.js
++++ b/backend/server.js
+@@ -16,10 +16,17 @@ function findTool(id) {
+   return tools.find((t) => t.id === id) || null;
+ }
+ 
++/**
++ * Sum a tool's revenue from its active (non-canceled) rentals, rounded to
++ * the nearest cent rather than truncated. rate * days * 100 can land just
++ * under the intended integer due to floating-point representation (e.g.
++ * 19.99 * 3 * 100 === 5996.999999999999), and flooring that silently
++ * drops a cent.
++ */
+ function enrichTool(tool) {
+   const activeRentals = rentals.filter((r) => r.toolId === tool.id && !r.canceled);
+   const revenue = activeRentals.reduce((sum, r) => sum + r.cost, 0);
+-  return { ...tool, revenue: Math.floor(revenue * 100) / 100 };
++  return { ...tool, revenue: Math.round(revenue * 100) / 100 };
+ }
+ 
+ app.get('/api/health', (req, res) => {
+@@ -45,7 +52,7 @@ app.post('/api/tools', (req, res) => {
+ });
+ 
+ app.delete('/api/tools/:id', (req, res) => {
+-  const id = req.params.id;
++  const id = Number(req.params.id);
+   const index = tools.findIndex((t) => t.id === id);
+   if (index === -1) {
+     return res.status(404).json({ error: `no tool with id ${id}` });
+@@ -67,18 +74,24 @@ app.post('/api/tools/:id/rent', (req, res) => {
+     return res.status(400).json({ error: 'a valid start date before the end date is required' });
+   }
+ 
++  // Two intervals only truly overlap if one starts before the other ends
++  // on both sides -- using strict inequalities here (rather than <=/>=)
++  // means a rental ending on a given day and another starting that same
++  // day are treated as back-to-back, not overlapping. Canceled rentals
++  // are excluded entirely, since a canceled reservation shouldn't keep
++  // blocking the dates it used to occupy.
+   const overlap = rentals.some((r) => {
+-    if (r.toolId !== toolId) return false;
++    if (r.toolId !== toolId || r.canceled) return false;
+     const rStart = new Date(r.start).getTime();
+     const rEnd = new Date(r.end).getTime();
+-    return newStart <= rEnd && newEnd >= rStart;
++    return newStart < rEnd && newEnd > rStart;
+   });
+   if (overlap) {
+     return res.status(409).json({ error: 'these dates overlap an existing rental' });
+   }
+ 
+   const days = (newEnd - newStart) / (1000 * 60 * 60 * 24);
+-  const cost = Math.floor(tool.rate * days * 100) / 100;
++  const cost = Math.round(tool.rate * days * 100) / 100;
+ 
+   const rental = {
+     id: nextRentalId++,
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 8d05da6..39026e3 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -20,7 +20,7 @@
+ 
+ .app-layout {
+   display: flex;
+-  flex-direction: column;
++  flex-direction: row;
+   gap: 30px;
+ }
+ 
+diff --git a/frontend/src/App.js b/frontend/src/App.js
+index c95c323..cba34dd 100644
+--- a/frontend/src/App.js
++++ b/frontend/src/App.js
+@@ -1,4 +1,4 @@
+-import React, { useCallback, useEffect, useState } from 'react';
++import React, { useCallback, useEffect, useRef, useState } from 'react';
+ import * as api from './api';
+ import './App.css';
+ 
+@@ -65,8 +65,12 @@ export default function App() {
+     fetchData().catch((e) => setError(e.message));
+   }, [fetchData]);
+ 
++  const isAddingToolRef = useRef(false);
++
+   async function handleAddTool(e) {
+     e.preventDefault();
++    if (isAddingToolRef.current) return;
++    isAddingToolRef.current = true;
+     setError('');
+     try {
+       await api.addTool(newTool.name, newTool.rate);
+@@ -74,6 +78,8 @@ export default function App() {
+       await fetchData();
+     } catch (err) {
+       setError(err.message);
++    } finally {
++      isAddingToolRef.current = false;
+     }
+   }
+ 
+@@ -103,6 +109,9 @@ export default function App() {
+     setError('');
+     try {
+       await api.cancelRental(id);
++      // Canceling a rental frees up its dates and changes revenue, so the
++      // whole dashboard is refreshed after it.
++      await fetchData();
+     } catch (err) {
+       setError(err.message);
+     }
